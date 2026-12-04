@@ -1,6 +1,10 @@
+import dotenv from 'dotenv';
+dotenv.config({ path: '.env.local' });
+
 import express from 'express';
-import { randomBytes, scryptSync, timingSafeEqual } from 'node:crypto';
+import { createHmac, randomBytes, scryptSync, timingSafeEqual } from 'node:crypto';
 import { createStore } from './store.js';
+import { createSupabaseStore } from './supabase-store.js';
 
 const priorities = ['Low', 'Medium', 'High', 'Urgent'];
 const statuses = ['Requested', 'In progress', 'Scheduled', 'Completed'];
@@ -13,9 +17,10 @@ const seedAccounts = [
   { id: 'USR-STAFF-001', email: 'staff@campuscare.test', password: 'Staff123!', name: 'Lanz Macapagal', role: 'staff' },
 ];
 
-export function createApp({ store = createStore() } = {}) {
+export function createApp({ store: providedStore } = {}) {
   const app = express();
-  const sessions = new Map();
+  const store = providedStore ?? (process.env.SUPABASE_URL ? createSupabaseStore() : createStore());
+  const sessionSecret = process.env.APP_SESSION_SECRET || 'campuscare-local-development-secret';
   app.use(express.json({ limit: '14mb' }));
 
   app.get('/api/health', (_request, response) => {
@@ -35,7 +40,7 @@ export function createApp({ store = createStore() } = {}) {
       const user = createUser({ name, email: normalizedEmail, password, role: 'student' });
       data.users.push(user);
       await store.write(data);
-      return response.status(201).json(createSession(user, sessions));
+      return response.status(201).json(createSession(user, sessionSecret));
     } catch (error) {
       return next(error);
     }
@@ -49,25 +54,46 @@ export function createApp({ store = createStore() } = {}) {
       if (!user || !verifyPassword(request.body?.password, user.passwordHash)) {
         return response.status(401).json({ message: 'Email or password is incorrect.' });
       }
-      return response.json(createSession(user, sessions));
+      return response.json(createSession(user, sessionSecret));
     } catch (error) {
       return next(error);
     }
   });
 
-  app.post('/api/auth/logout', (request, response) => {
-    const token = request.get('authorization')?.replace(/^Bearer\s+/i, '');
-    if (token) sessions.delete(token);
-    response.status(204).end();
+  app.post('/api/auth/logout', async (request, response, next) => {
+    try {
+      const token = request.get('authorization')?.replace(/^Bearer\s+/i, '');
+      const session = token && verifySessionToken(token, sessionSecret);
+      if (session?.jti) {
+        const data = await store.read();
+        data.revokedTokens = Array.isArray(data.revokedTokens) ? data.revokedTokens : [];
+        if (!data.revokedTokens.includes(session.jti)) data.revokedTokens.push(session.jti);
+        await store.write(data);
+      }
+      response.status(204).end();
+    } catch (error) {
+      next(error);
+    }
   });
 
-  app.use('/api', (request, response, next) => {
+  app.use('/api', async (request, response, next) => {
     const token = request.get('authorization')?.replace(/^Bearer\s+/i, '');
-    const user = token && sessions.get(token);
-    if (!user) return response.status(401).json({ message: 'Please sign in to access CampusCare.' });
-    request.user = user;
-    request.sessionToken = token;
-    return next();
+    const session = token && verifySessionToken(token, sessionSecret);
+    if (!session) return response.status(401).json({ message: 'Please sign in to access CampusCare.' });
+
+    try {
+      const data = await store.read();
+      if (data.revokedTokens?.includes(session.jti)) {
+        return response.status(401).json({ message: 'Please sign in to access CampusCare.' });
+      }
+      const account = data.users?.find((user) => user.id === session.id);
+      if (!account) return response.status(401).json({ message: 'Please sign in to access CampusCare.' });
+      request.user = publicUser(account);
+      request.sessionToken = token;
+      return next();
+    } catch (error) {
+      return next(error);
+    }
   });
 
   app.get('/api/account', async (request, response, next) => {
@@ -119,9 +145,6 @@ export function createApp({ store = createStore() } = {}) {
       }
       await store.write(data);
       const updatedUser = publicUser(user);
-      for (const [token, sessionUser] of sessions) {
-        if (sessionUser.id === user.id) sessions.set(token, updatedUser);
-      }
       return response.json(updatedUser);
     } catch (error) {
       return next(error);
@@ -404,11 +427,25 @@ function hashPassword(password) {
   return `${salt}:${scryptSync(password, salt, 64).toString('hex')}`;
 }
 
-function createSession(user, sessions) {
-  const token = randomBytes(32).toString('hex');
-  const account = publicUser(user);
-  sessions.set(token, account);
-  return { token, user: account };
+function createSession(user, sessionSecret) {
+  const account = { ...publicUser(user), jti: randomBytes(24).toString('hex') };
+  const payload = Buffer.from(JSON.stringify(account)).toString('base64url');
+  const signature = createHmac('sha256', sessionSecret).update(payload).digest('base64url');
+  return { token: `${payload}.${signature}`, user: account };
+}
+
+function verifySessionToken(token, sessionSecret) {
+  const [payload, signature] = token.split('.');
+  if (!payload || !signature) return null;
+  const expectedSignature = createHmac('sha256', sessionSecret).update(payload).digest('base64url');
+  const signatureBuffer = Buffer.from(signature);
+  const expectedBuffer = Buffer.from(expectedSignature);
+  if (signatureBuffer.length !== expectedBuffer.length || !timingSafeEqual(signatureBuffer, expectedBuffer)) return null;
+  try {
+    return JSON.parse(Buffer.from(payload, 'base64url').toString('utf8'));
+  } catch {
+    return null;
+  }
 }
 
 function publicUser({ id, name, email, role, createdAt }) {

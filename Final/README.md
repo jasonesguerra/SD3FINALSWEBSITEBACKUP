@@ -22,7 +22,22 @@ npm run dev
 
 Open the Vite URL printed in the terminal, normally `http://localhost:5173`. The Express API runs at `http://localhost:4000`; Vite proxies `/api` requests to it. Check `http://localhost:4000/api/health` to confirm the backend is available.
 
-Useful commands:
+## Deploy with Supabase and Vercel
+
+1. Create a Supabase project and run `supabase-schema.sql` in its SQL editor.
+2. Copy `.env.example` to `.env.local` and set `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY`, and `APP_SESSION_SECRET`.
+3. Seed the existing demo data:
+
+```powershell
+npm run seed:supabase
+```
+
+4. Deploy to Vercel from this project folder and add the same environment variables in Project Settings.
+5. The included `vercel.json` serves `/api/*` through the Express application.
+
+Use a strong, random `APP_SESSION_SECRET`; never expose `SUPABASE_SERVICE_ROLE_KEY` to the browser.
+
+## Useful commands
 
 ```powershell
 npm test
